@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 #if NET8_0_OR_GREATER
 using System.Buffers;
 #endif
@@ -1052,6 +1053,10 @@ namespace Nikse.SubtitleEdit.Core.Forms
             // dialogs marked with en/em dashes: all the dialog logic below only knows "-", so
             // swap the leading dashes for "- " and restore the original style at the end (#16726)
             input = ReplaceLeadingDialogDashes(input, out var dialogDash, out var dialogDashSpace);
+
+            // the same logic takes the "-" of "-40" for a dialog dash and removes it, so mark the number
+            var unmarked = input;
+            input = MarkMinusSigns(input);
             var originalAfterU2010Replace = input;
 
             var text = RemoveColon(input);
@@ -1466,12 +1471,78 @@ namespace Nikse.SubtitleEdit.Core.Forms
                 text = RestoreLeadingDialogDashes(text, dialogDash, dialogDashSpace);
             }
 
+            text = input != unmarked ? RestoreMinusSigns(text) : text;
+
             if (inputWithoutUnicodeReplace.Contains("\u2010") && !inputWithoutUnicodeReplace.Contains("-"))
             {
                 text = text.Replace("-", "\u2010"); // try to keep original dashes
             }
 
             return text.Trim();
+        }
+
+        // While the dialog rules run, the first digit of a negative number is swapped for its Vai twin.
+        // It is still one digit to them, and the twin shows which numbers must have their "-" after.
+        private const char VaiZero = '\uA620';
+        private static readonly Regex NegativeNumber = new Regex(@"(-\p{Sc}?)([0-9])", RegexOptions.Compiled);
+
+        // A dash that is not against a number: behind a name or a sound, or also opening a line
+        private static readonly Regex DashBehindLabel = new Regex(@"[:)\]][ \t]*""?[-\u2013\u2014](?!\p{Sc}?\.?\d)", RegexOptions.Compiled);
+        private static readonly Regex DialogDash = new Regex(@"(^|[:)\]])\s*""?[-\u2013\u2014](?!\p{Sc}?\.?\d)", RegexOptions.Compiled | RegexOptions.Multiline);
+
+        private static string MarkMinusSigns(string text)
+        {
+            if (text.Any(ch => ch >= VaiZero && ch <= VaiZero + 9))
+            {
+                return text; // the text uses these digits itself
+            }
+
+            return NegativeNumber.Replace(text, m => IsMinusSign(text, m.Index) ? m.Groups[1].Value + (char)(VaiZero + m.Groups[2].Value[0] - '0') : m.Value);
+        }
+
+        // Only a hyphen that cannot be a dialog dash
+        private static bool IsMinusSign(string text, int index)
+        {
+            var start = text.LastIndexOf('\n', index) + 1;
+            var prefix = HtmlUtil.RemoveHtmlTags(text.Substring(start, index - start), true);
+            var before = prefix.Trim();
+            var nameAbove = before.Length == 0;
+            if (nameAbove)
+            {
+                before = HtmlUtil.RemoveHtmlTags(text.Substring(0, start), true).Trim();
+                if (!before.EndsWith(':'))
+                {
+                    return false; // it opens the line, and no name stands on the line above
+                }
+            }
+
+            if (before.EndsWith('-'))
+            {
+                return prefix.EndsWith(' '); // "- -40": the dialog dash is already there
+            }
+
+            // Behind a name or a comma on this line, only "NAME: -Hi." elsewhere in the cue makes it a
+            // dialog dash. Behind a sound, or under a name, another line that opens with one does too.
+            var end = text.IndexOf('\n', index);
+            var otherLines = text.Remove(start, (end < 0 ? text.Length : end) - start);
+            var last = before[before.Length - 1];
+            var dialogDash = !nameAbove && ":,".IndexOf(last) >= 0 ? DashBehindLabel : DialogDash;
+            return ":,)]".IndexOf(last) >= 0 &&
+                   ("-\u2013\u2014".IndexOf(before[0]) >= 0 || !dialogDash.IsMatch(HtmlUtil.RemoveHtmlTags(otherLines, true)));
+        }
+
+        private static string RestoreMinusSigns(string text)
+        {
+            // "- 40" that opens a cue with no dialog is the sign, spaced out by the dash rules
+            var dialogLines = HtmlUtil.RemoveHtmlTags(text, true).SplitToLines()
+                .Count(line => Regex.IsMatch(line, @"^\s*[-\u2013\u2014](?!\p{Sc}?[\uA620-\uA629])"));
+            if (dialogLines <= 1)
+            {
+                text = Regex.Replace(text, @"^((?:<[^>]*>|\{[^}]*\})*)- (?=\p{Sc}?[\uA620-\uA629])", "$1-");
+            }
+
+            // every other dash is a dialog dash and stays; a number gets "-" unless it still has it
+            return Regex.Replace(text, @"-?(\p{Sc}?)([\uA620-\uA629])", m => "-" + m.Groups[1].Value + (char)('0' + m.Groups[2].Value[0] - VaiZero));
         }
 
         private const char EnDash = '\u2013';
